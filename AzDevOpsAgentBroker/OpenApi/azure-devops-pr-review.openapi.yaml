@@ -1,163 +1,130 @@
 openapi: 3.0.1
 info:
   title: Azure DevOps AI Reviewer Code Tools
-  description: Atomic backend APIs that allow an AI Agent to inspect pull request diffs, fetch repository file streams, and publish markdown conversations back to Azure DevOps.
-  version: 1.0.0
+  description: Backend APIs for an AI reviewer to inspect PR diffs, fetch file context, and publish review comments.
+  version: 1.1.0
 servers:
   - url: https://azdevopsagentbroker.azurewebsites.net/api
     description: Production Azure Functions Host
+components:
+  schemas:
+    PrRef:
+      type: object
+      required: [project, repoId, prId]
+      properties:
+        project:
+          type: string
+          description: Azure DevOps project name or ID.
+        repoId:
+          type: string
+          description: Repository GUID or name.
+        prId:
+          type: integer
+          description: Pull request ID.
 paths:
   /GetPullRequestDetails:
     post:
       operationId: get_pr_details
-      summary: Fetches metadata about an active Pull Request
-      description: Returns descriptive information regarding target branches, status, and authors for a specific Azure DevOps PR.
+      summary: PR metadata
+      description: Returns title, description, source/target branch, status, author and commitId (pass that commitId to get_file_content).
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                project:
-                  type: string
-                  description: Azure DevOps project name or ID
-                repoId:
-                  type: string
-                  description: The target GUID or name of the repository
-                prId:
-                  type: integer
-                  description: The specific numerical identity of the PR
-              required:
-                - project
-                - repoId
-                - prId
+              $ref: '#/components/schemas/PrRef'
       responses:
         '200':
-          description: Successfully retrieved pull request properties string.
+          description: Slim PR metadata JSON.
   /GetPullRequestDiff:
     post:
       operationId: get_pr_diff
-      summary: Extracts line-by-line code diffs for every file changed in the pull request
-      description: Fetches the PR iteration changes, retrieves both old and new blob content for each file, and computes a unified diff with +/- line markers. Returns a structured JSON object with pullRequestId and a filesChanged array containing path, changeType, and diff text. This gives the agent the full code delta in a single call.
+      summary: Full PR diff
+      description: >-
+        Returns every reviewable code change in one call. Response: {pullRequestId, filesChanged:[{path, changeType, diff}], deletedFiles, skippedFiles}.
+        Diff line format: "+N|text" = added/modified line where N is the right-side line number and is the ONLY value valid for an inline comment;
+        "N|text" = unchanged context; "-|text" = removed line; "..." = omitted region.
+        Binary, lock, minified and generated files are excluded; oversized diffs are truncated with a marker. Call this once per review.
       requestBody:
         required: true
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                project:
-                  type: string
-                  description: Azure DevOps project name or ID
-                repoId:
-                  type: string
-                  description: The target repository identity
-                prId:
-                  type: integer
-                  description: The pull request tracking ID
-              required:
-                - project
-                - repoId
-                - prId
+              $ref: '#/components/schemas/PrRef'
       responses:
         '200':
-          description: Structured diff with line-by-line code changes for each file in the pull request.
-          content:
-            application/json:
-              schema:
-                type: object
-                properties:
-                  pullRequestId:
-                    type: integer
-                    description: The pull request ID.
-                  filesChanged:
-                    type: array
-                    description: List of changed files with their computed diffs.
-                    items:
-                      type: object
-                      properties:
-                        path:
-                          type: string
-                          description: The file path in the repository.
-                        changeType:
-                          type: string
-                          description: 'The type of change: add, edit, delete, or rename.'
-                          enum:
-                            - add
-                            - edit
-                            - delete
-                            - rename
-                        diff:
-                          type: string
-                          description: "Compact unified diff with new-file line numbers. Format: 'L<lineNum>: + <text>' for added lines, '     - <text>' for removed lines, 'L<lineNum>:   <text>' for context. Only modified lines with 3 lines of surrounding context are shown. Non-adjacent hunks separated by '...' markers. Use the L<number> prefix to determine the correct line number when posting inline PR comments."
+          description: Compact structured diff.
   /GetFileContent:
     post:
       operationId: get_file_content
-      summary: Retrieves the full source code stream of a specific repository file path
-      description: Used when the model needs file-level context beyond the lines provided inside the raw diff stream (e.g., assessing complete Angular component classes or extensive legacy .NET class configuration files).
+      summary: File context (read-only)
+      description: >-
+        Fetch numbered source lines ("N|text") only when the diff lacks context for a finding. Always pass startLine/endLine to request a
+        narrow window; unbounded requests are capped. Lines returned here are read-only context and must never receive comments.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
+              required: [project, repoId, filePath, commitId]
               properties:
                 project:
                   type: string
-                  description: Azure DevOps project name or ID
                 repoId:
                   type: string
-                  description: The target repository identity
                 filePath:
                   type: string
-                  description: The exact relative path inside the repository (e.g., /src/app/app.component.ts)
+                  description: Repository-relative path, e.g. /src/app/app.component.ts
                 commitId:
                   type: string
-                  description: Commit SHA used to fetch file content snapshot
-              required:
-                - project
-                - repoId
-                - filePath
-                - commitId
+                  description: Commit SHA from get_pr_details.
+                startLine:
+                  type: integer
+                  description: First line to return (1-based).
+                endLine:
+                  type: integer
+                  description: Last line to return.
       responses:
         '200':
-          description: Raw string contents of the requested source code file.
+          description: Line-numbered file window.
   /PostPRComment:
     post:
-      operationId: post_pr_comment
-      summary: Publishes a markdown discussion thread review back to the Pull Request
-      description: Allows the agent to leaves its automated review comments on specific lines or provide a macro summary evaluation text.
+      operationId: post_pr_comments
+      summary: Publish all review comments
+      description: >-
+        Publishes the whole review in a SINGLE call. Send every inline finding plus the summary in the comments array;
+        do not call this endpoint more than once per review. Omit path/line for the overall summary comment.
       requestBody:
         required: true
         content:
           application/json:
             schema:
               type: object
+              required: [project, repoId, prId, comments]
               properties:
                 project:
                   type: string
-                  description: Azure DevOps project name or ID
                 repoId:
                   type: string
-                  description: The unique repository id string
                 prId:
                   type: integer
-                  description: The unique PR identifier
-                comment:
-                  type: string
-                  description: The comprehensive markdown critique or suggestion to leave on the PR thread
-                path:
-                  type: string
-                  description: Relative target file file path. Leave out if submitting a high-level general summary review.
-                line:
-                  type: integer
-                  description: Target line location. Leave out if submitting a high-level general summary review.
-              required:
-                - project
-                - repoId
-                - prId
-                - comment
+                comments:
+                  type: array
+                  description: All review threads to publish at once.
+                  items:
+                    type: object
+                    required: [comment]
+                    properties:
+                      comment:
+                        type: string
+                        description: Markdown review text.
+                      path:
+                        type: string
+                        description: File path for an inline comment. Omit for the summary.
+                      line:
+                        type: integer
+                        description: Right-side line number taken from a "+N|" diff line. Omit for the summary.
       responses:
         '200':
-          description: Review comment thread posted successfully.
+          description: '{posted, failed, errors}'

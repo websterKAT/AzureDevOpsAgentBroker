@@ -3,7 +3,7 @@
   "info": {
     "title": "Azure DevOps PR Review Broker",
     "description": "Tools for reviewing Azure DevOps pull requests: retrieve PR diffs, details, file contents, and post review comments.",
-    "version": "1.0.0"
+    "version": "1.1.0"
   },
   "servers": [
     {
@@ -19,8 +19,8 @@
     "/GetPullRequestDiff": {
       "post": {
         "operationId": "getPullRequestDiff",
-        "summary": "Get the line-by-line code diff for a pull request",
-        "description": "Retrieves the file changes from the latest iteration of a pull request. For each changed file, fetches the old and new blob content from Azure DevOps and computes a unified line-by-line diff (with +/- markers). Returns a structured JSON object with pullRequestId and a filesChanged array containing the path, changeType, and diff text for every modified file. This gives the agent the full code delta in a single call.",
+        "summary": "Get the full pull request diff",
+        "description": "Returns every reviewable code change in one call. Binary, lock, minified and generated files are excluded, deleted files are listed by name only, and oversized diffs are truncated. Call this once per review.",
         "parameters": [
           {
             "name": "code",
@@ -66,15 +66,25 @@
                           },
                           "changeType": {
                             "type": "string",
-                            "description": "The type of change: add, edit, delete, or rename.",
-                            "enum": ["add", "edit", "delete", "rename"]
+                            "description": "add, edit or rename.",
+                            "enum": ["add", "edit", "rename"]
                           },
                           "diff": {
                             "type": "string",
-                            "description": "Compact unified diff with new-file line numbers. Format: 'L<lineNum>: + <text>' for added lines, '     - <text>' for removed lines, 'L<lineNum>:   <text>' for context. Only modified lines with 3 lines of surrounding context are shown. Non-adjacent hunks separated by '...' markers. Use the L<number> prefix to determine the correct line number when posting inline PR comments."
+                            "description": "Compact diff. '+N|text' = added/modified line, where N is the right-side line number and the ONLY value valid for an inline comment. 'N|text' = unchanged context. '-|text' = removed line. '...' = omitted region."
                           }
                         }
                       }
+                    },
+                    "deletedFiles": {
+                      "type": "array",
+                      "description": "Paths deleted by this PR. Content is omitted and they cannot receive comments.",
+                      "items": { "type": "string" }
+                    },
+                    "skippedFiles": {
+                      "type": "array",
+                      "description": "Paths excluded as non-reviewable or over the size budget.",
+                      "items": { "type": "string" }
                     }
                   }
                 }
@@ -90,8 +100,8 @@
     "/GetPullRequestDetails": {
       "post": {
         "operationId": "getPullRequestDetails",
-        "summary": "Get pull request metadata and details",
-        "description": "Retrieves full details of a pull request including title, description, author, reviewers, status, and branch information.",
+        "summary": "Get pull request metadata",
+        "description": "Returns title, description, source/target branch, status, author and commitId. Pass that commitId to getFileContent.",
         "parameters": [
           {
             "name": "code",
@@ -133,8 +143,8 @@
     "/GetFileContent": {
       "post": {
         "operationId": "getFileContent",
-        "summary": "Get the content of a file at a specific commit",
-        "description": "Retrieves the full content of a file from the repository at a given commit SHA. Useful for reading source code referenced in a pull request diff.",
+        "summary": "Get read-only file context at a commit",
+        "description": "Returns line-numbered source ('N|text') for a narrow window of a file. Use only when the diff lacks the context needed for a finding, and always pass startLine/endLine. Lines returned here are read-only context and must never receive comments.",
         "parameters": [
           {
             "name": "code",
@@ -176,8 +186,8 @@
     "/PostPRComment": {
       "post": {
         "operationId": "postPRComment",
-        "summary": "Post a review comment on a pull request",
-        "description": "Posts a comment thread on a pull request. Can be a general comment or an inline comment on a specific file and line number.",
+        "summary": "Publish all review comments in one call",
+        "description": "Publishes the entire review at once. Put every inline finding plus the overall summary in the comments array. Do not call this endpoint more than once per review.",
         "parameters": [
           {
             "name": "code",
@@ -201,17 +211,17 @@
         },
         "responses": {
           "200": {
-            "description": "Comment posted successfully.",
+            "description": "Comments posted.",
             "content": {
               "application/json": {
                 "schema": {
                   "type": "object",
                   "properties": {
-                    "success": {
-                      "type": "boolean"
+                    "posted": {
+                      "type": "integer"
                     },
-                    "message": {
-                      "type": "string"
+                    "failed": {
+                      "type": "integer"
                     }
                   }
                 }
@@ -271,12 +281,20 @@
           "commitId": {
             "type": "string",
             "description": "The commit SHA to retrieve the file content at."
+          },
+          "startLine": {
+            "type": "integer",
+            "description": "First line to return (1-based). Always set this to keep the response small."
+          },
+          "endLine": {
+            "type": "integer",
+            "description": "Last line to return."
           }
         }
       },
       "PostCommentInput": {
         "type": "object",
-        "required": ["project", "repoId", "prId", "comment"],
+        "required": ["project", "repoId", "prId", "comments"],
         "properties": {
           "project": {
             "type": "string",
@@ -290,17 +308,27 @@
             "type": "integer",
             "description": "The pull request ID number."
           },
-          "comment": {
-            "type": "string",
-            "description": "The review comment content (supports markdown)."
-          },
-          "path": {
-            "type": "string",
-            "description": "Optional. File path for an inline comment (e.g. /src/app/main.ts). Must be provided together with line."
-          },
-          "line": {
-            "type": "integer",
-            "description": "Optional. Line number for an inline comment. Must be provided together with path and must be greater than 0."
+          "comments": {
+            "type": "array",
+            "description": "Every review thread to publish, including the summary.",
+            "items": {
+              "type": "object",
+              "required": ["comment"],
+              "properties": {
+                "comment": {
+                  "type": "string",
+                  "description": "Markdown review text."
+                },
+                "path": {
+                  "type": "string",
+                  "description": "File path for an inline comment. Omit for the summary comment."
+                },
+                "line": {
+                  "type": "integer",
+                  "description": "Right-side line number taken from a '+N|' diff line. Omit for the summary comment."
+                }
+              }
+            }
           }
         }
       }

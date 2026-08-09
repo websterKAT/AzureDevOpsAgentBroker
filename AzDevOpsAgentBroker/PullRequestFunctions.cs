@@ -5,6 +5,7 @@ using Microsoft.Azure.Functions.Worker;
 using Microsoft.Azure.Functions.Worker.Http;
 using Microsoft.Extensions.Logging;
 using System;
+using System.Collections.Generic;
 using System.IO;
 using System.Net;
 using System.Text.Json;
@@ -97,7 +98,7 @@ namespace AzDevOpsAgentBroker
                 return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.InternalServerError, "Missing AzDoOrgUrl or AzDoPat configuration.");
 
             var broker = new DevOpsBroker(orgUrl, pat);
-            string content = await broker.GetFileContent(project, input.RepoId, input.FilePath, input.CommitId);
+            string content = await broker.GetFileContent(project, input.RepoId, input.FilePath, input.CommitId, input.StartLine, input.EndLine);
 
             return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.OK, content);
         }
@@ -116,14 +117,33 @@ namespace AzDevOpsAgentBroker
             string requestBody = await new StreamReader(req.Body).ReadToEndAsync();
             var input = JsonSerializer.Deserialize<PostCommentInput>(requestBody);
 
-            if (string.IsNullOrWhiteSpace(input?.Project) || string.IsNullOrEmpty(input?.RepoId) || input.PrId <= 0 || string.IsNullOrEmpty(input?.Comment))
-                return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.BadRequest, "Project, RepoId, PrId, and Comment are required.");
+            if (string.IsNullOrWhiteSpace(input?.Project) || string.IsNullOrEmpty(input?.RepoId) || input.PrId <= 0)
+                return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.BadRequest, "Project, RepoId and PrId are required.");
 
-            if ((!string.IsNullOrWhiteSpace(input.Path) && !input.Line.HasValue) ||
-                (string.IsNullOrWhiteSpace(input.Path) && input.Line.HasValue) ||
-                (input.Line.HasValue && input.Line.Value <= 0))
+            var items = new List<(string Comment, string? Path, int? Line)>();
+
+            if (input.Comments is { Count: > 0 })
             {
-                return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.BadRequest, "For inline comments, both Path and Line (> 0) are required.");
+                foreach (var c in input.Comments)
+                {
+                    if (string.IsNullOrWhiteSpace(c.Comment))
+                        return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.BadRequest, "Every item in comments requires a non-empty comment.");
+                    if (!IsValidAnchor(c.Path, c.Line))
+                        return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.BadRequest, "For inline comments, both path and line (> 0) are required.");
+
+                    items.Add((c.Comment!, c.Path, c.Line));
+                }
+            }
+            else if (!string.IsNullOrEmpty(input.Comment))
+            {
+                if (!IsValidAnchor(input.Path, input.Line))
+                    return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.BadRequest, "For inline comments, both path and line (> 0) are required.");
+
+                items.Add((input.Comment, input.Path, input.Line));
+            }
+            else
+            {
+                return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.BadRequest, "Either comment or comments is required.");
             }
 
             string orgUrl = Environment.GetEnvironmentVariable("AzDoOrgUrl");
@@ -134,14 +154,24 @@ namespace AzDevOpsAgentBroker
                 return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.InternalServerError, "Missing AzDoOrgUrl or AzDoPat configuration.");
 
             var broker = new DevOpsBroker(orgUrl, pat);
-            await broker.PostPRComment(project, input.RepoId, input.PrId, input.Comment, input.Path, input.Line);
+            string result = await broker.PostPRComments(project, input.RepoId, input.PrId, items);
 
-            return await FunctionResponses.CreateJsonResponse(req, HttpStatusCode.OK, new { success = true, message = "Comment posted successfully." });
+            return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.OK, result);
+        }
+
+        private static bool IsValidAnchor(string? path, int? line)
+        {
+            if (string.IsNullOrWhiteSpace(path) && !line.HasValue)
+                return true;
+
+            return !string.IsNullOrWhiteSpace(path) && line.HasValue && line.Value > 0;
         }
     }
 
     public static class PRWebhookReceiver
     {
+        private const string ReviewTargetRef = "refs/heads/develop";
+
         private static readonly string? ProjectEndpoint = FoundryHelper.GetEnvironmentValue("FoundryProjectEndpoint");
         private static readonly string? AgentName = FoundryHelper.GetEnvironmentValue("FoundryAgentName");
 
@@ -174,6 +204,17 @@ namespace AzDevOpsAgentBroker
 
             log.LogInformation("PR metadata parsed successfully -> PR ID: {PrId} | Repo GUID: {RepoId} | Project: {Project} | Target: {TargetBranch}", prId, repoId, project, targetBranch);
 
+            // Reviews run only for PRs into develop; uat and main PRs are acknowledged and dropped.
+            if (!string.Equals(targetBranch, ReviewTargetRef, StringComparison.OrdinalIgnoreCase))
+            {
+                log.LogInformation("Skipping PR {PrId}: target branch {TargetBranch} is not {ReviewTargetRef}.", prId, targetBranch, ReviewTargetRef);
+                return await FunctionResponses.CreateJsonResponse(req, HttpStatusCode.OK, new
+                {
+                    status = "Skipped. Reviews run only for pull requests targeting develop.",
+                    targetBranch
+                });
+            }
+
             try
             {
                 var credential = FoundryHelper.CreateCredential();
@@ -188,14 +229,8 @@ namespace AzDevOpsAgentBroker
                    defaultConversationId: conversation.Id);
 
                 // Invoke the agent via the Foundry Responses API (not the legacy Assistants API)
-                string userPrompt = $"Please execute a thorough code quality and security review for project: '{project}', repositoryId: '{repoId}' and pullRequestId: {prId}.\n\n" +
-                    "STRICT REVIEW CONSTRAINTS:\n" +
-                    "1. Autonomously invoke your connected OpenAPI tools to extract the git code diff changes.\n" +
-                    "2. CRITICAL SCOPE BOUNDARY: You MUST ONLY generate inline comments for lines that are NEWLY ADDED or MODIFIED (marked with '+' in the git diff).\n" +
-                    "3. DO NOT post comments on existing, unmodified lines, even if they contain anti-patterns or bugs.\n" +
-                    "4. If you use getFileContent for context, treat unmodified lines strictly as read-only references.\n" +
-                    "5. Analyze modified lines against Angular 8 and .NET Framework 4.8 guidelines and publish findings directly to the PR thread.";
-
+                // Rules live in the agent's system instructions; repeating them here only burns tokens per run.
+                string userPrompt = $"Review pull request. project='{project}', repositoryId='{repoId}', pullRequestId={prId}.";
 
                 log.LogInformation($"user Promt:{userPrompt}");
                 var response = responsesClient.CreateResponse(userPrompt);
@@ -284,6 +319,24 @@ namespace AzDevOpsAgentBroker
 
         [JsonPropertyName("commitId")]
         public string? CommitId { get; set; }
+
+        [JsonPropertyName("startLine")]
+        public int? StartLine { get; set; }
+
+        [JsonPropertyName("endLine")]
+        public int? EndLine { get; set; }
+    }
+
+    public class ReviewComment
+    {
+        [JsonPropertyName("comment")]
+        public string? Comment { get; set; }
+
+        [JsonPropertyName("path")]
+        public string? Path { get; set; }
+
+        [JsonPropertyName("line")]
+        public int? Line { get; set; }
     }
 
     public class PostCommentInput
@@ -299,6 +352,9 @@ namespace AzDevOpsAgentBroker
 
         [JsonPropertyName("comment")]
         public string? Comment { get; set; }
+
+        [JsonPropertyName("comments")]
+        public List<ReviewComment>? Comments { get; set; }
 
         [JsonPropertyName("path")]
         public string? Path { get; set; }
