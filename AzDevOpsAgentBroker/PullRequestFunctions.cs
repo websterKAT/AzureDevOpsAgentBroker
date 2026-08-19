@@ -5,6 +5,7 @@ using Microsoft.Azure.Functions.Worker;
 using Microsoft.Azure.Functions.Worker.Http;
 using Microsoft.Extensions.Logging;
 using System;
+using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.IO;
 using System.Net;
@@ -168,46 +169,74 @@ namespace AzDevOpsAgentBroker
         }
     }
 
-    public static class PRWebhookReceiver
+    public class PRWebhookReceiver
     {
         private const string ReviewTargetRef = "refs/heads/develop";
 
         private static readonly string? ProjectEndpoint = FoundryHelper.GetEnvironmentValue("FoundryProjectEndpoint");
         private static readonly string? AgentName = FoundryHelper.GetEnvironmentValue("FoundryAgentName");
 
-        [Function("PRWebhookReceiver")]
-        public static async Task<HttpResponseData> Run(
-            [HttpTrigger(AuthorizationLevel.Function, "post")] HttpRequestData req,
-            FunctionContext context)
+        private static readonly HashSet<string> ReviewableEventTypes = new(StringComparer.OrdinalIgnoreCase)
         {
-            ILogger log = context.GetLogger("PRWebhookReceiver");
-            log.LogInformation("Webhook received from Azure DevOps Pull Request trigger event");
+            "git.pullrequest.created",
+            "git.pullrequest.updated"
+        };
+
+        // Azure DevOps re-delivers a service hook that does not answer within its timeout, so the same PR iteration
+        // must be remembered long enough to outlive both the retry schedule and the agent run itself.
+        private static readonly TimeSpan DedupeWindow = TimeSpan.FromMinutes(15);
+        private static readonly ConcurrentDictionary<string, DateTimeOffset> StartedReviews = new();
+
+        private readonly ILogger _log;
+
+        public PRWebhookReceiver(ILoggerFactory loggerFactory)
+        {
+            _log = loggerFactory.CreateLogger<PRWebhookReceiver>();
+        }
+
+        [Function("PRWebhookReceiver")]
+        public async Task<HttpResponseData> Run(
+            [HttpTrigger(AuthorizationLevel.Function, "post")] HttpRequestData req)
+        {
+            _log.LogInformation("Webhook received from Azure DevOps Pull Request trigger event");
 
             if (string.IsNullOrWhiteSpace(ProjectEndpoint) || string.IsNullOrWhiteSpace(AgentName))
             {
-                log.LogError("Missing Foundry configuration. FoundryProjectEndpoint and FoundryAgentName are required.");
+                _log.LogError("Missing Foundry configuration. FoundryProjectEndpoint and FoundryAgentName are required.");
                 return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.InternalServerError, "Missing FoundryProjectEndpoint and/or FoundryAgentName configuration.");
             }
 
             string requestBody = await new StreamReader(req.Body).ReadToEndAsync();
 
-            log.LogInformation("Request: {@requestBody}", requestBody);
+            _log.LogInformation("Request: {@requestBody}", requestBody);
             var payload = JsonSerializer.Deserialize<PullRequestWebhookPayload>(requestBody);
 
             string? repoId = payload?.Resource?.Repository?.Id;
             string? project = payload?.Resource?.Repository?.Project?.Name;
             int prId = payload?.Resource?.PullRequestId ?? 0;
             string? targetBranch = payload?.Resource?.TargetRefName;
+            string? eventType = payload?.EventType;
 
             if (string.IsNullOrWhiteSpace(repoId) || prId <= 0 || string.IsNullOrWhiteSpace(project))
                 return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.BadRequest, "Invalid webhook payload. Repository id, project, and pullRequestId are required.");
 
-            log.LogInformation("PR metadata parsed successfully -> PR ID: {PrId} | Repo GUID: {RepoId} | Project: {Project} | Target: {TargetBranch}", prId, repoId, project, targetBranch);
+            _log.LogInformation("PR metadata parsed successfully -> PR ID: {PrId} | Repo GUID: {RepoId} | Project: {Project} | Target: {TargetBranch} | Event: {EventType}", prId, repoId, project, targetBranch, eventType);
+
+            // Comment, vote and merge events are echoes of the agent's own activity and would loop the review.
+            if (!string.IsNullOrWhiteSpace(eventType) && !ReviewableEventTypes.Contains(eventType))
+            {
+                _log.LogInformation("Skipping PR {PrId}: event type {EventType} does not warrant a review.", prId, eventType);
+                return await FunctionResponses.CreateJsonResponse(req, HttpStatusCode.OK, new
+                {
+                    status = "Skipped. Event type does not trigger a review.",
+                    eventType
+                });
+            }
 
             // Reviews run only for PRs into develop; uat and main PRs are acknowledged and dropped.
             if (!string.Equals(targetBranch, ReviewTargetRef, StringComparison.OrdinalIgnoreCase))
             {
-                log.LogInformation("Skipping PR {PrId}: target branch {TargetBranch} is not {ReviewTargetRef}.", prId, targetBranch, ReviewTargetRef);
+                _log.LogInformation("Skipping PR {PrId}: target branch {TargetBranch} is not {ReviewTargetRef}.", prId, targetBranch, ReviewTargetRef);
                 return await FunctionResponses.CreateJsonResponse(req, HttpStatusCode.OK, new
                 {
                     status = "Skipped. Reviews run only for pull requests targeting develop.",
@@ -215,38 +244,67 @@ namespace AzDevOpsAgentBroker
                 });
             }
 
+            string commitId = payload?.Resource?.LastMergeSourceCommit?.CommitId ?? "unknown";
+            string dedupeKey = $"{repoId}:{prId}:{commitId}";
+
+            PruneExpiredKeys();
+            if (!StartedReviews.TryAdd(dedupeKey, DateTimeOffset.UtcNow))
+            {
+                _log.LogInformation("Skipping PR {PrId}: a review for commit {CommitId} was already started.", prId, commitId);
+                return await FunctionResponses.CreateJsonResponse(req, HttpStatusCode.OK, new
+                {
+                    status = "Duplicate delivery. A review for this pull request iteration is already running or complete.",
+                    pullRequestId = prId
+                });
+            }
+
+            // The agent run takes far longer than the Azure DevOps service hook timeout, so ack first and review after.
+            _ = Task.Run(() => RunReviewAsync(project, repoId, prId, dedupeKey));
+
+            return await FunctionResponses.CreateJsonResponse(req, HttpStatusCode.Accepted, new
+            {
+                status = "Code review accepted and running in the background.",
+                agentName = AgentName,
+                pullRequestId = prId
+            });
+        }
+
+        private async Task RunReviewAsync(string project, string repoId, int prId, string dedupeKey)
+        {
             try
             {
                 var credential = FoundryHelper.CreateCredential();
-
-                // Verify the portal agent exists via the Projects SDK
-                var projectClient = new AIProjectClient(new Uri(ProjectEndpoint), credential);
+                var projectClient = new AIProjectClient(new Uri(ProjectEndpoint!), credential);
 
                 ProjectConversation conversation = projectClient.ProjectOpenAIClient.GetProjectConversationsClient().CreateProjectConversation();
 
                 ProjectResponsesClient responsesClient = projectClient.ProjectOpenAIClient.GetProjectResponsesClientForAgent(
-                   defaultAgent: AgentName,
+                   defaultAgent: AgentName!,
                    defaultConversationId: conversation.Id);
 
-                // Invoke the agent via the Foundry Responses API (not the legacy Assistants API)
                 // Rules live in the agent's system instructions; repeating them here only burns tokens per run.
                 string userPrompt = $"Review pull request. project='{project}', repositoryId='{repoId}', pullRequestId={prId}.";
 
-                log.LogInformation($"user Promt:{userPrompt}");
-                var response = responsesClient.CreateResponse(userPrompt);
+                _log.LogInformation("Starting agent review for PR {PrId}. Prompt: {UserPrompt}", prId, userPrompt);
+                var response = await responsesClient.CreateResponseAsync(userPrompt);
 
-                log.LogInformation("Agent completed successfully via Responses API. {@OutputText}", response.Value.GetOutputText());
-
-                return await FunctionResponses.CreateJsonResponse(req, HttpStatusCode.OK, new
-                {
-                    status = "Code review execution completed successfully.",
-                    agentName = AgentName
-                });
+                _log.LogInformation("Agent completed successfully via Responses API for PR {PrId}. {@OutputText}", prId, response.Value.GetOutputText());
             }
             catch (Exception ex)
             {
-                    log.LogError(ex, $"Critical error running the Agentic Review Orchestrator.{ex.Message}");
-                return await FunctionResponses.CreateTextResponse(req, HttpStatusCode.InternalServerError, "Failed to execute PR review agent.");
+                // Release the key so a later delivery for the same iteration can retry.
+                StartedReviews.TryRemove(dedupeKey, out _);
+                _log.LogError(ex, "Critical error running the Agentic Review Orchestrator for PR {PrId}.", prId);
+            }
+        }
+
+        private static void PruneExpiredKeys()
+        {
+            DateTimeOffset cutoff = DateTimeOffset.UtcNow - DedupeWindow;
+            foreach (var entry in StartedReviews)
+            {
+                if (entry.Value < cutoff)
+                    StartedReviews.TryRemove(entry.Key, out _);
             }
         }
     }
@@ -365,6 +423,9 @@ namespace AzDevOpsAgentBroker
 
     public class PullRequestWebhookPayload
     {
+        [JsonPropertyName("eventType")]
+        public string? EventType { get; set; }
+
         [JsonPropertyName("resource")]
         public PullRequestWebhookResource? Resource { get; set; }
     }
@@ -379,6 +440,15 @@ namespace AzDevOpsAgentBroker
 
         [JsonPropertyName("targetRefName")]
         public string? TargetRefName { get; set; }
+
+        [JsonPropertyName("lastMergeSourceCommit")]
+        public PullRequestWebhookCommit? LastMergeSourceCommit { get; set; }
+    }
+
+    public class PullRequestWebhookCommit
+    {
+        [JsonPropertyName("commitId")]
+        public string? CommitId { get; set; }
     }
 
     public class PullRequestWebhookRepository
