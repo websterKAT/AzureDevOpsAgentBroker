@@ -72,41 +72,28 @@ namespace AzDevOpsAgentBroker.Services
 
             foreach (var entry in changeEntries.EnumerateArray())
             {
-                var item = entry.GetProperty("item");
-                string path = item.GetProperty("path").GetString() ?? "";
-                string objectId = item.GetProperty("objectId").GetString() ?? "";
-
-                // Determine change type
-                string changeType = "edit";
-                if (entry.TryGetProperty("changeType", out var ct))
-                {
-                    if (ct.ValueKind == System.Text.Json.JsonValueKind.String)
-                    {
-                        changeType = ct.GetString()?.ToLowerInvariant() ?? "edit";
-                    }
-                    else if (ct.ValueKind == System.Text.Json.JsonValueKind.Number)
-                    {
-                        changeType = ct.GetInt32() switch
-                        {
-                            1 => "add",
-                            2 => "edit",
-                            16 => "delete",
-                            18 => "rename",
-                            _ => "edit"
-                        };
-                    }
-                }
-
-                // Skip folder entries (no objectId or path ends with /)
-                if (string.IsNullOrEmpty(objectId) || path.EndsWith("/"))
-                {
+                if (!entry.TryGetProperty("item", out var item))
                     continue;
-                }
 
+                string path = GetString(item, "path");
+                string objectId = GetString(item, "objectId");
+                string changeType = GetChangeType(entry);
+
+                bool isFolder = item.TryGetProperty("isFolder", out var folderProp) && folderProp.ValueKind == JsonValueKind.True;
+                if (string.IsNullOrEmpty(path) || isFolder || path.EndsWith("/"))
+                    continue;
+
+                // Azure DevOps omits objectId on deleted entries, so this check must come before objectId is required.
                 // Deleted files can never receive inline comments, so their old content is pure token waste.
                 if (changeType == "delete")
                 {
                     deleted.Add(path);
+                    continue;
+                }
+
+                if (string.IsNullOrEmpty(objectId))
+                {
+                    skipped.Add(path);
                     continue;
                 }
 
@@ -138,8 +125,7 @@ namespace AzDevOpsAgentBroker.Services
                     else
                     {
                         // edit or rename: compute diff between original and new blob
-                        string originalObjectId = item.TryGetProperty("originalObjectId", out var origProp)
-                            ? origProp.GetString() ?? "" : "";
+                        string originalObjectId = GetString(item, "originalObjectId");
 
                         string newContent = await GetBlobContent(project, repoId, objectId);
                         if (IsBinary(newContent))
@@ -182,6 +168,38 @@ namespace AzDevOpsAgentBroker.Services
                 skippedFiles = skipped.Count > 0 ? skipped : null
             };
             return JsonSerializer.Serialize(result, CompactJson);
+        }
+
+        private static string GetString(JsonElement element, string name)
+        {
+            return element.TryGetProperty(name, out var value) && value.ValueKind == JsonValueKind.String
+                ? value.GetString() ?? ""
+                : "";
+        }
+
+        // VersionControlChangeType is a flags enum: the API may send "edit, rename" / "delete, sourceRename" or a combined number.
+        private static string GetChangeType(JsonElement entry)
+        {
+            const int Add = 1, Rename = 8, Delete = 16;
+
+            if (!entry.TryGetProperty("changeType", out var ct))
+                return "edit";
+
+            if (ct.ValueKind == JsonValueKind.Number && ct.TryGetInt32(out int flags))
+            {
+                if ((flags & Delete) != 0) return "delete";
+                if ((flags & Add) != 0) return "add";
+                if ((flags & Rename) != 0) return "rename";
+                return "edit";
+            }
+
+            string text = ct.ValueKind == JsonValueKind.String ? (ct.GetString() ?? "").ToLowerInvariant() : "";
+            var parts = text.Split(',').Select(p => p.Trim()).ToArray();
+
+            if (parts.Contains("delete")) return "delete";
+            if (parts.Contains("add")) return "add";
+            if (parts.Contains("rename")) return "rename";
+            return "edit";
         }
 
         private static bool IsNonReviewable(string path)
