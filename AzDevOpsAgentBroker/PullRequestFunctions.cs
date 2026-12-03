@@ -287,8 +287,18 @@ namespace AzDevOpsAgentBroker
 
                 _log.LogInformation("Starting agent review for PR {PrId}. Prompt: {UserPrompt}", prId, userPrompt);
                 var response = await responsesClient.CreateResponseAsync(userPrompt);
+                var result = response.Value;
 
-                _log.LogInformation("Agent completed successfully via Responses API for PR {PrId}. {@OutputText}", prId, response.Value.GetOutputText());
+                // A run that fails inside Foundry (model call rejected, tool error) returns normally with an error attached; it does not throw.
+                if (result.Error is not null)
+                {
+                    StartedReviews.TryRemove(dedupeKey, out _);
+                    _log.LogError("Agent run failed for PR {PrId}. Status: {Status} | Code: {ErrorCode} | Message: {ErrorMessage}",
+                        prId, result.Status, result.Error.Code, result.Error.Message);
+                    return;
+                }
+
+                _log.LogInformation("Agent completed for PR {PrId}. Status: {Status}. {@OutputText}", prId, result.Status, result.GetOutputText());
             }
             catch (Exception ex)
             {
