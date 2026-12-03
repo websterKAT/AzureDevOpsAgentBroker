@@ -171,8 +171,6 @@ namespace AzDevOpsAgentBroker
 
     public class PRWebhookReceiver
     {
-        private const string ReviewTargetRef = "refs/heads/develop";
-
         private static readonly string? ProjectEndpoint = FoundryHelper.GetEnvironmentValue("FoundryProjectEndpoint");
         private static readonly string? AgentName = FoundryHelper.GetEnvironmentValue("FoundryAgentName");
 
@@ -230,17 +228,6 @@ namespace AzDevOpsAgentBroker
                 {
                     status = "Skipped. Event type does not trigger a review.",
                     eventType
-                });
-            }
-
-            // Reviews run only for PRs into develop; uat and main PRs are acknowledged and dropped.
-            if (!string.Equals(targetBranch, ReviewTargetRef, StringComparison.OrdinalIgnoreCase))
-            {
-                _log.LogInformation("Skipping PR {PrId}: target branch {TargetBranch} is not {ReviewTargetRef}.", prId, targetBranch, ReviewTargetRef);
-                return await FunctionResponses.CreateJsonResponse(req, HttpStatusCode.OK, new
-                {
-                    status = "Skipped. Reviews run only for pull requests targeting develop.",
-                    targetBranch
                 });
             }
 

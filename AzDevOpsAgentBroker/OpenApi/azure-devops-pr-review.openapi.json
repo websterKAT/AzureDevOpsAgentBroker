@@ -21,17 +21,6 @@
         "operationId": "getPullRequestDiff",
         "summary": "Get the full pull request diff",
         "description": "Returns every reviewable code change in one call. Binary, lock, minified and generated files are excluded, deleted files are listed by name only, and oversized diffs are truncated. Call this once per review.",
-        "parameters": [
-          {
-            "name": "code",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string"
-            },
-            "description": "Function authorization key."
-          }
-        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -102,17 +91,6 @@
         "operationId": "getPullRequestDetails",
         "summary": "Get pull request metadata",
         "description": "Returns title, description, source/target branch, status, author and commitId. Pass that commitId to getFileContent.",
-        "parameters": [
-          {
-            "name": "code",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string"
-            },
-            "description": "Function authorization key."
-          }
-        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -145,17 +123,6 @@
         "operationId": "getFileContent",
         "summary": "Get read-only file context at a commit",
         "description": "Returns line-numbered source ('N|text') for a narrow window of a file. Use only when the diff lacks the context needed for a finding, and always pass startLine/endLine. Lines returned here are read-only context and must never receive comments.",
-        "parameters": [
-          {
-            "name": "code",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string"
-            },
-            "description": "Function authorization key."
-          }
-        ],
         "requestBody": {
           "required": true,
           "content": {
@@ -188,17 +155,6 @@
         "operationId": "postPRComment",
         "summary": "Publish all review comments in one call",
         "description": "Publishes the entire review at once. Put every inline finding plus the overall summary in the comments array. Do not call this endpoint more than once per review.",
-        "parameters": [
-          {
-            "name": "code",
-            "in": "query",
-            "required": true,
-            "schema": {
-              "type": "string"
-            },
-            "description": "Function authorization key."
-          }
-        ],
         "requestBody": {
           "required": true,
           "content": {
